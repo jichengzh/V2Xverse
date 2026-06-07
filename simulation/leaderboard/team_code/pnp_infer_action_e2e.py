@@ -478,6 +478,28 @@ class PnP_infer():
 		self.prev_surround_map = {}
 
 		self.pre_raw_data_bank = {}
+
+		############
+		###### latency-aware frame alignment (sim_closedloop_arch_v1.md §3.2/§3.3)
+		############
+		# Dynamic latency->frame delay + ZOH for the RSU branch. Driven by either
+		# a measured latency (from the C-1 inference server) or an injected E7
+		# archive latency ('latency_inject_ms' in sim config). See design §3.4.
+		self._lat_aligner = None
+		self._lat_audit_rows = []
+		self._latency_inject_ms = None
+		self._latency_source_tag = 'measured_in_carla'
+		sim_cfg = self.config.get('simulation', {})
+		if 'latency_inject_ms' in sim_cfg:
+			from team_code.closedloop.latency_frame_align import RsuLatencyAligner
+			self._lat_aligner = RsuLatencyAligner()
+			self._latency_inject_ms = float(sim_cfg['latency_inject_ms'])
+			self._latency_source_tag = 'injected_from_E7'
+		elif sim_cfg.get('latency_aware', False):
+			from team_code.closedloop.latency_frame_align import RsuLatencyAligner
+			self._lat_aligner = RsuLatencyAligner()
+			self._latency_source_tag = 'measured_in_carla'
+
 		############
 		###### multi-agent related components
 		############
@@ -502,6 +524,26 @@ class PnP_infer():
 			(self.save_path / "meta").mkdir(parents=True, exist_ok=False)
 
 
+	def _dump_latency_audit(self):
+		"""Write the per-frame latency-alignment audit log (design §3.3-3, 6 cols).
+		CSV columns: step,delta,used_rsu_frame_id,is_zoh_held,latency_ms_source,zoh_age_frames.
+		Written under save_path/meta if available, else /tmp."""
+		import csv as _csv
+		if self.save_path is not None:
+			out = os.path.join(str(self.save_path), 'meta', 'latency_align_audit.csv')
+		else:
+			out = '/tmp/latency_align_audit.csv'
+		try:
+			with open(out, 'w', newline='') as f:
+				w = _csv.DictWriter(f, fieldnames=[
+					'step', 'delta', 'used_rsu_frame_id', 'is_zoh_held',
+					'latency_ms_source', 'zoh_age_frames'])
+				w.writeheader()
+				for row in self._lat_audit_rows:
+					w.writerow(row)
+		except Exception as ex:
+			print('latency audit dump failed:', ex)
+
 	def get_action_from_list_inter(self, car_data_raw, rsu_data_raw, step, timestamp):
 		'''
 		generate the action for N cars from the record data.
@@ -519,9 +561,9 @@ class PnP_infer():
 		controll_all: list, detailed actions for N cars.
 		'''
 		
-		## communication latency, get data from 6 frames past (6*50ms = 300ms)
+		## communication latency, get data from N frames past (legacy static mode)
 		if 'comm_latency' in self.config['simulation']:
-			raw_data_dict = {'car_data': car_data_raw, 
+			raw_data_dict = {'car_data': car_data_raw,
 							'rsu_data': rsu_data_raw}
 			self.pre_raw_data_bank.update({step: raw_data_dict})
 			latency_step = self.config['simulation']['comm_latency']
@@ -530,7 +572,7 @@ class PnP_infer():
 			# print('len_laten_bank:', len(self.pre_raw_data_bank.keys()))
 			sorted_keys = sorted(list(self.pre_raw_data_bank.keys()))
 			if step > latency_step:
-				if step-sorted_keys[0] > latency_step:   
+				if step-sorted_keys[0] > latency_step:
 					self.pre_raw_data_bank.pop(sorted_keys[0])
 				if step-latency_step in self.pre_raw_data_bank:
 					raw_data_used = self.pre_raw_data_bank[step-latency_step]
@@ -541,6 +583,34 @@ class PnP_infer():
 					rsu_data_raw = raw_data_used['rsu_data']
 				else:
 					print('latency data not found!')
+
+		## ★ latency-aware dynamic frame alignment + ZOH (design §3.2/§3.3)
+		## Replaces the static comm_latency with a per-frame measured/injected
+		## latency -> Delta = ceil(L/50ms) delay applied to the RSU/other-CAV
+		## branch only; ego self-data (i==0) stays current. ZOH on the RSU path.
+		if self._lat_aligner is not None:
+			# producer: submit this frame's RSU+collab payload, keyed by frame id
+			rsu_payload = {
+				'car_data': [car_data_raw[i] if i > 0 else None
+							 for i in range(len(car_data_raw))],
+				'rsu_data': rsu_data_raw,
+			}
+			lat_ms = self._latency_inject_ms  # injected E7 archive (or None -> measured wiring in C-4+)
+			delta_sub = self._lat_aligner.submit(
+				step, rsu_payload, lat_ms, self._latency_source_tag)
+			# consumer: pick the delayed (and possibly zero-order-held) RSU result
+			used_payload, audit = self._lat_aligner.consume(step)
+			self._lat_aligner.gc(step)
+			if used_payload is not None:
+				for i in range(len(car_data_raw)):
+					if i > 0 and i < len(used_payload['car_data']) \
+							and used_payload['car_data'][i] is not None:
+						car_data_raw[i] = used_payload['car_data'][i]
+				rsu_data_raw = used_payload['rsu_data']
+			# else: no RSU available yet at sim start -> ego keeps its own current
+			#       perception (caller contract; ego never delayed/held), design §3.3-3
+			self._lat_audit_rows.append(audit)
+			self._dump_latency_audit()
 
 		### load data for visualization and planning
 		car_data, car_mask = self.check_data(car_data_raw)
