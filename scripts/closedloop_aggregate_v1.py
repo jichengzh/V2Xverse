@@ -122,7 +122,7 @@ def _audit_stats(results_root, arm_dir, route_id):
 
 
 FIELDNAMES = [
-    "route_id", "arm", "inject_ms",
+    "route_id", "arm", "inject_ms", "isolation",
     "driving_score", "route_completion", "infraction_penalty",
     "collisions_pedestrian", "collisions_vehicle", "collisions_layout",
     "red_light", "outside_route_lanes", "route_dev",
@@ -133,7 +133,7 @@ FIELDNAMES = [
 ]
 
 
-def aggregate(results_root, out_csv):
+def aggregate(results_root, out_csv, isolation="unknown"):
     rows = []
     for arm_dir in sorted(os.listdir(results_root)):
         full = os.path.join(results_root, arm_dir)
@@ -157,7 +157,7 @@ def aggregate(results_root, out_csv):
             audit = _audit_stats(results_root, arm_dir, rid)
             row = {
                 "route_id": rid, "arm": arm_label, "inject_ms": inject_ms,
-                "ego_json": ego_json,
+                "isolation": isolation, "ego_json": ego_json,
             }
             row.update(res)
             row.update(audit)
@@ -179,8 +179,10 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--results-root", default="results")
     ap.add_argument("--out", default="results/closedloop_sweep_v1.csv")
+    ap.add_argument("--isolation", default="unknown",
+                    help="single_card_shared (injected-only) | separate_gpu (isolated)")
     args = ap.parse_args()
-    aggregate(args.results_root, args.out)
+    aggregate(args.results_root, args.out, args.isolation)
 
 
 if __name__ == "__main__":

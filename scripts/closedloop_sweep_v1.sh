@@ -31,11 +31,38 @@ INFER_GPU=${2:?need infer_gpu (evaluator+perception)}  # e.g. 0
 PORT=${3:-40000}
 TM_PORT=$((PORT + 5))
 
-if [ "$RENDER_GPU" = "$INFER_GPU" ]; then
-    echo "[ABORT] render_gpu == infer_gpu ($RENDER_GPU). Compute isolation"
-    echo "        (§3.1) requires DISTINCT GPUs: CARLA render must not pollute"
-    echo "        perception latency. Pass two different GPU ids."
-    exit 2
+# ---- P1 single-card mode (team-lead authorized 2026-06-09) -------------------
+# SIM_SINGLE_CARD=1 lets CARLA + inference SHARE one GPU. This is VALID for the
+# injected-latency sweep (latency_ms_source=injected_from_E7): in CARLA sync
+# mode the perception result is deterministic, control is bit-identical, and
+# Delta=ceil(L/50) is computed from the injected value, NOT wallclock -- so
+# sharing a card does NOT corrupt the sweep. It only inflates wallclock and
+# removes the compute-isolation that protects MEASURED-latency purity (deferred
+# to P2 Orin). The result CSV is tagged isolation=single_card_shared so this is
+# never silently confused with the separate-GPU runs.
+SIM_SINGLE_CARD=${SIM_SINGLE_CARD:-0}
+if [ "$SIM_SINGLE_CARD" = "1" ]; then
+    ISOLATION_TAG="single_card_shared"
+    echo "############################################################"
+    echo "# SINGLE-CARD MODE: CARLA+inference share GPU $RENDER_GPU"
+    echo "#   valid for INJECTED-latency sweep ONLY, NOT compute-isolated;"
+    echo "#   wallclock inflated. Measured-latency anchors -> P2 Orin."
+    echo "#   result tagged isolation=single_card_shared"
+    echo "############################################################"
+    if [ "$RENDER_GPU" != "$INFER_GPU" ]; then
+        echo "[note] single-card mode but render_gpu($RENDER_GPU)!=infer_gpu($INFER_GPU);"
+        echo "       forcing infer_gpu=$RENDER_GPU so both pin the same card."
+        INFER_GPU=$RENDER_GPU
+    fi
+else
+    ISOLATION_TAG="separate_gpu"
+    if [ "$RENDER_GPU" = "$INFER_GPU" ]; then
+        echo "[ABORT] render_gpu == infer_gpu ($RENDER_GPU). Compute isolation"
+        echo "        (§3.1) requires DISTINCT GPUs: CARLA render must not pollute"
+        echo "        perception latency. Pass two different GPU ids, OR set"
+        echo "        SIM_SINGLE_CARD=1 for the injected-latency single-card sweep."
+        exit 2
+    fi
 fi
 
 # ---- config ----
@@ -43,6 +70,13 @@ REPO=$(cd "$(dirname "$0")/.." && pwd)
 cd "$REPO" || { echo "[ABORT] cannot cd to repo $REPO"; exit 2; }
 
 ROUTES=(0 146 28 160 141 135)             # 6 routes (design §4.B, junction-geometry selected)
+# Temporary route override for PILOT runs WITHOUT editing the canonical 6-route
+# definition above. e.g. SWEEP_ROUTES="0" for the r0-only pilot. Whitespace-sep.
+if [ -n "${SWEEP_ROUTES:-}" ]; then
+    # shellcheck disable=SC2206
+    ROUTES=(${SWEEP_ROUTES})
+    echo "[sweep] ROUTES overridden via SWEEP_ROUTES -> ${ROUTES[*]} (pilot mode)"
+fi
 INJECT_MS=(0 50 108 150 219 300 500)       # 7 injected-latency arms (§4.A)
 # 8th arm = no-roadside (C-5 disable_rsu:true), handled separately below.
 
@@ -58,6 +92,7 @@ mkdir -p results
 : > "$FAIL_LOG"   # truncate failure log for this sweep
 echo "[sweep] repo=$REPO render_gpu=$RENDER_GPU infer_gpu=$INFER_GPU port=$PORT"
 echo "[sweep] routes=${ROUTES[*]}  arms=ms{${INJECT_MS[*]}}+norsu  scen=$SCEN_CONFIG"
+echo "[sweep] isolation=$ISOLATION_TAG (single_card_shared=injected-only / separate_gpu=isolated)"
 
 # -----------------------------------------------------------------------------
 # gpu_guard <gpu_id> : abort whole sweep if the GPU is busy (util>5% or mem>50MiB)
@@ -172,9 +207,11 @@ PY
 # =============================================================================
 # MAIN SWEEP
 # =============================================================================
-# guard both GPUs ONCE up front (whole-sweep gate)
+# guard GPU(s) ONCE up front (whole-sweep gate). Single-card mode: one card.
 gpu_guard "$RENDER_GPU"
-gpu_guard "$INFER_GPU"
+if [ "$SIM_SINGLE_CARD" != "1" ]; then
+    gpu_guard "$INFER_GPU"
+fi
 
 # ---- 7 injected-latency arms ----
 for rid in "${ROUTES[@]}"; do
@@ -221,8 +258,8 @@ for rid in "${ROUTES[@]}"; do
 done
 
 # ---- aggregate all arms -> single CSV ----
-echo "[sweep] aggregating -> $SWEEP_CSV"
-python3 "$AGG" --results-root results --out "$SWEEP_CSV"
+echo "[sweep] aggregating -> $SWEEP_CSV (isolation=$ISOLATION_TAG)"
+python3 "$AGG" --results-root results --out "$SWEEP_CSV" --isolation "$ISOLATION_TAG"
 
 echo "[sweep] DONE. csv=$SWEEP_CSV failures=$FAIL_LOG"
 echo "[sweep] (failures, if any):"
