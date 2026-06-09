@@ -518,6 +518,32 @@ class PnP_infer():
 			self._latency_source_tag = 'measured_in_carla'
 
 		############
+		###### τ-trace collection (§3.8 R-1: measure real per-call perception τ)
+		############
+		# When simulation.trace_collect_out is set (R-1 collect run), the perception
+		# forward is wrapped with CUDA-Event timing each frame.  Warmup calls
+		# (simulation.trace_collect_warmup, default=20) are excluded from the CSV.
+		# 口径: CUDA-Event around to_device→post_process (forward-only, no IPC).
+		# latency_ms_source = 'trace_replay_codriving_4090' (same tag as trace mode).
+		self._trace_collect_out    = sim_cfg.get('trace_collect_out', None)
+		self._trace_collect_warmup = int(sim_cfg.get('trace_collect_warmup', 20))
+		self._trace_collect_calls  = 0        # total calls (warmup included)
+		self._trace_collect_rows   = []       # list of (call_idx, tau_ms)
+		if self._trace_collect_out is not None:
+			import os as _os
+			_os.makedirs(_os.path.dirname(_os.path.abspath(self._trace_collect_out)),
+						 exist_ok=True)
+			try:
+				self._tc_evt_s = torch.cuda.Event(enable_timing=True)
+				self._tc_evt_e = torch.cuda.Event(enable_timing=True)
+				self._tc_cuda  = True
+			except Exception:
+				self._tc_cuda  = False
+			print("[pnp_infer] ★ trace_collect_out=%s  warmup=%d  cuda_event=%s" %
+				  (self._trace_collect_out, self._trace_collect_warmup,
+				   getattr(self, '_tc_cuda', False)))
+
+		############
 		###### multi-agent related components
 		############
 
@@ -560,6 +586,27 @@ class PnP_infer():
 					w.writerow(row)
 		except Exception as ex:
 			print('latency audit dump failed:', ex)
+
+	def _flush_trace_collect(self):
+		"""Append all accumulated (call_idx, tau_ms) rows to trace_collect_out CSV.
+
+		Called after every timed forward pass so the trace is persisted
+		incrementally (survives SIGKILL mid-run).  §3.8 R-1.
+		口径: CUDA-Event forward-only around to_device → post_process.
+		"""
+		import csv as _csv
+		if not self._trace_collect_out or not self._trace_collect_rows:
+			return
+		# write the entire accumulated list (re-write) to keep the file consistent
+		# even if the process is killed mid-run.
+		try:
+			with open(self._trace_collect_out, 'w', newline='') as f:
+				w = _csv.writer(f)
+				w.writerow(['call_idx', 'tau_ms'])
+				for call_idx, tau_ms in self._trace_collect_rows:
+					w.writerow([call_idx, '%.4f' % tau_ms])
+		except Exception as ex:
+			print('[pnp_infer] trace_collect flush failed:', ex)
 
 	def get_action_from_list_inter(self, car_data_raw, rsu_data_raw, step, timestamp):
 		'''
@@ -649,7 +696,16 @@ class PnP_infer():
 		batch_data_perception = [data]
 		batch_data_perception = self.perception_dataloader.collate_batch_test(batch_data_perception, online_eval_only=True)
 		batch_data_perception = train_utils.to_device(batch_data_perception, self.device)
-		
+
+		# ── §3.8 R-1 τ-trace collection: CUDA-Event start ────────────────────
+		if self._trace_collect_out is not None:
+			if self._tc_cuda:
+				torch.cuda.synchronize()
+				self._tc_evt_s.record()
+			else:
+				_tc_t0 = time.time()
+		# ──────────────────────────────────────────────────────────────────────
+
 		infer_result = inference_utils.inference_intermediate_fusion_multiclass(batch_data_perception,
 														self.perception_model,
 														self.perception_dataloader,
@@ -668,6 +724,21 @@ class PnP_infer():
 		if "comm_rate" in output_dict['ego']:
 			infer_result.update({"comm_rate" : output_dict['ego']['comm_rate']})
 		############################################################
+
+		# ── §3.8 R-1 τ-trace collection: CUDA-Event stop ─────────────────────
+		if self._trace_collect_out is not None:
+			if self._tc_cuda:
+				self._tc_evt_e.record()
+				torch.cuda.synchronize()
+				tau_ms = self._tc_evt_s.elapsed_time(self._tc_evt_e)
+			else:
+				tau_ms = (time.time() - _tc_t0) * 1000.0
+			self._trace_collect_calls += 1
+			if self._trace_collect_calls > self._trace_collect_warmup:
+				call_idx = self._trace_collect_calls - self._trace_collect_warmup - 1
+				self._trace_collect_rows.append((call_idx, tau_ms))
+				self._flush_trace_collect()
+		# ──────────────────────────────────────────────────────────────────────
 
 		attrib_list = ['pred_box_tensor', 'pred_score', 'gt_box_tensor']
 		for attrib in attrib_list:
