@@ -24,11 +24,96 @@ non-blocking on the agent side (design C-2 acceptance criterion).
 This module is pure-python (no torch) and unit-testable in isolation.
 """
 
+import csv
 import math
+import os
 
 
 FRAME_MS = 50.0          # CARLA sync 20 Hz => 50 ms / frame (design §3.0)
 DEFAULT_MAX_DELAY_FRAMES = 10   # 500 ms cap, aligned w/ CoBEVFlow upper bound (design §3.3-2)
+
+
+# ---------------------------------------------------------------------------
+# Trace-replay latency source (§3.8 R-3)
+# ---------------------------------------------------------------------------
+
+class LatencyTraceReader:
+    """Read a pre-collected per-call latency trace CSV, cycling when exhausted.
+
+    CSV format (output of scripts/collect_rsu_latency_trace.py):
+        call_idx,tau_ms
+        0,<float>
+        1,<float>
+        ...
+
+    The reader iterates over tau_ms values in call_idx order.  When all
+    values have been consumed:
+      - ``cycle=True``  (default): wrap to index 0 and increment cycle_count.
+      - ``cycle=False`` : hold the last value indefinitely.
+
+    Either way a warning is emitted on the first wrap/hold so the audit log
+    can flag it.  ``latency_ms_source`` is always
+    ``'trace_replay_codriving_4090'`` (§3.8 口径).
+    """
+
+    LATENCY_SOURCE = 'trace_replay_codriving_4090'
+
+    def __init__(self, csv_path, cycle=True):
+        self._csv_path = csv_path
+        self._cycle = cycle
+        self._values = self._load(csv_path)   # list of float tau_ms
+        self._pos = 0
+        self._cycle_count = 0
+        if not self._values:
+            raise ValueError(
+                "LatencyTraceReader: empty or missing tau_ms in %s" % csv_path)
+        print("[LatencyTraceReader] loaded %d entries from %s (cycle=%s)" %
+              (len(self._values), csv_path, cycle))
+
+    @staticmethod
+    def _load(csv_path):
+        values = []
+        with open(csv_path, newline='') as f:
+            reader = csv.DictReader(f)
+            for row in reader:
+                values.append(float(row['tau_ms']))
+        return values
+
+    def next(self):
+        """Return next tau_ms from the trace.
+
+        Cycles (or holds last) when exhausted.  Emits a log line on first wrap.
+        """
+        if self._pos >= len(self._values):
+            if self._cycle:
+                self._cycle_count += 1
+                self._pos = 0
+                print("[LatencyTraceReader] trace exhausted, cycling (cycle #%d)" %
+                      self._cycle_count)
+            else:
+                # hold last value
+                if self._cycle_count == 0:
+                    self._cycle_count = 1  # mark as 'held' state
+                    print("[LatencyTraceReader] trace exhausted, holding last value")
+                return self._values[-1]
+        val = self._values[self._pos]
+        self._pos += 1
+        return val
+
+    @property
+    def n_calls(self):
+        """Total number of trace entries."""
+        return len(self._values)
+
+    @property
+    def cycle_count(self):
+        """Number of times the trace has wrapped around (cycle=True) or 1 if holding."""
+        return self._cycle_count
+
+    @property
+    def pos(self):
+        """Current read position (0-based index into values list)."""
+        return self._pos
 
 
 def latency_to_delay_frames(latency_ms, frame_ms=FRAME_MS,

@@ -482,15 +482,32 @@ class PnP_infer():
 		############
 		###### latency-aware frame alignment (sim_closedloop_arch_v1.md §3.2/§3.3)
 		############
-		# Dynamic latency->frame delay + ZOH for the RSU branch. Driven by either
-		# a measured latency (from the C-1 inference server) or an injected E7
-		# archive latency ('latency_inject_ms' in sim config). See design §3.4.
+		# Dynamic latency->frame delay + ZOH for the RSU branch. Driven by either:
+		#   (a) 'latency_inject_ms': scalar constant (injected E7 archive)
+		#   (b) 'latency_trace': path to CSV produced by collect_rsu_latency_trace.py
+		#                        (trace-replay, §3.8 R-2/R-3)
+		#   (c) 'latency_aware: true': per-frame measured in-carla timing
+		# Options (a) and (b) are mutually exclusive.  See design §3.4/§3.8.
 		self._lat_aligner = None
 		self._lat_audit_rows = []
 		self._latency_inject_ms = None
+		self._trace_reader = None           # ★ R-3: populated for latency_trace mode
 		self._latency_source_tag = 'measured_in_carla'
 		sim_cfg = self.config.get('simulation', {})
-		if 'latency_inject_ms' in sim_cfg:
+		if 'latency_inject_ms' in sim_cfg and 'latency_trace' in sim_cfg:
+			raise ValueError(
+				"pnp_infer: simulation.latency_inject_ms and simulation.latency_trace "
+				"are mutually exclusive — specify only one.")
+		if 'latency_trace' in sim_cfg:
+			# ★ R-3 trace-replay mode (§3.8)
+			from team_code.closedloop.latency_frame_align import (
+				RsuLatencyAligner, LatencyTraceReader)
+			self._lat_aligner = RsuLatencyAligner()
+			self._trace_reader = LatencyTraceReader(sim_cfg['latency_trace'])
+			self._latency_source_tag = LatencyTraceReader.LATENCY_SOURCE
+			print("[pnp_infer] latency_trace mode: %s (%d entries)" %
+				  (sim_cfg['latency_trace'], self._trace_reader.n_calls))
+		elif 'latency_inject_ms' in sim_cfg:
 			from team_code.closedloop.latency_frame_align import RsuLatencyAligner
 			self._lat_aligner = RsuLatencyAligner()
 			self._latency_inject_ms = float(sim_cfg['latency_inject_ms'])
@@ -595,7 +612,11 @@ class PnP_infer():
 							 for i in range(len(car_data_raw))],
 				'rsu_data': rsu_data_raw,
 			}
-			lat_ms = self._latency_inject_ms  # injected E7 archive (or None -> measured wiring in C-4+)
+			# ★ R-3: per-call tau from trace (cycles when exhausted), or constant inject
+			if self._trace_reader is not None:
+				lat_ms = self._trace_reader.next()
+			else:
+				lat_ms = self._latency_inject_ms  # injected E7 archive (or None -> measured wiring in C-4+)
 			delta_sub = self._lat_aligner.submit(
 				step, rsu_payload, lat_ms, self._latency_source_tag)
 			# consumer: pick the delayed (and possibly zero-order-held) RSU result

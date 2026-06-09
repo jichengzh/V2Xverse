@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-"""Unit tests for latency_frame_align (design §3.2/§3.3). Pure-python, no GPU.
+"""Unit tests for latency_frame_align (design §3.2/§3.3/§3.8). Pure-python, no GPU.
 
 Run: python simulation/leaderboard/team_code/closedloop/test_latency_frame_align.py
 """
-import sys, os
+import csv
+import sys, os, tempfile
 sys.path.insert(0, os.path.dirname(__file__))
-from latency_frame_align import latency_to_delay_frames, RsuLatencyAligner, FRAME_MS
+from latency_frame_align import latency_to_delay_frames, RsuLatencyAligner, LatencyTraceReader, FRAME_MS
 
 
 def check(cond, msg):
@@ -81,10 +82,109 @@ def test_ego_never_held_is_caller_contract():
     check(p is None and au['is_zoh_held'] is True, "empty start: None + zoh flag (caller uses ego-only)")
 
 
+def _write_trace_csv(path, tau_list):
+    """Helper: write a minimal trace CSV for testing."""
+    with open(path, 'w', newline='') as f:
+        w = csv.writer(f)
+        w.writerow(['call_idx', 'tau_ms'])
+        for i, t in enumerate(tau_list):
+            w.writerow([i, '%.4f' % t])
+
+
+def test_trace_reader_basic():
+    """LatencyTraceReader reads call_idx order, returns correct tau values."""
+    taus = [108.0, 219.0, 50.0, 300.0, 20.0]
+    with tempfile.NamedTemporaryFile(mode='w', suffix='.csv', delete=False) as tf:
+        path = tf.name
+    try:
+        _write_trace_csv(path, taus)
+        reader = LatencyTraceReader(path, cycle=True)
+        check(reader.n_calls == 5, "LatencyTraceReader: n_calls=5")
+        for i, expected in enumerate(taus):
+            val = reader.next()
+            check(abs(val - expected) < 1e-3,
+                  "LatencyTraceReader: call %d tau=%.3f" % (i, expected))
+    finally:
+        os.unlink(path)
+
+
+def test_trace_reader_cycle():
+    """LatencyTraceReader cycles back to index 0 when exhausted."""
+    taus = [100.0, 200.0, 150.0]
+    with tempfile.NamedTemporaryFile(mode='w', suffix='.csv', delete=False) as tf:
+        path = tf.name
+    try:
+        _write_trace_csv(path, taus)
+        reader = LatencyTraceReader(path, cycle=True)
+        # exhaust once
+        for _ in range(3):
+            reader.next()
+        check(reader.cycle_count == 0, "trace_reader: no cycle yet after first pass")
+        # next call triggers cycle
+        val = reader.next()
+        check(reader.cycle_count == 1, "trace_reader: cycle_count=1 after wrap")
+        check(abs(val - taus[0]) < 1e-3, "trace_reader: cycled back to taus[0]")
+        check(reader.pos == 1, "trace_reader: pos=1 after reading one after wrap")
+    finally:
+        os.unlink(path)
+
+
+def test_trace_reader_hold_last():
+    """LatencyTraceReader holds last value when cycle=False."""
+    taus = [100.0, 200.0]
+    with tempfile.NamedTemporaryFile(mode='w', suffix='.csv', delete=False) as tf:
+        path = tf.name
+    try:
+        _write_trace_csv(path, taus)
+        reader = LatencyTraceReader(path, cycle=False)
+        reader.next(); reader.next()  # exhaust
+        val = reader.next()  # should hold 200.0
+        check(abs(val - 200.0) < 1e-3, "trace_reader hold: returns last value (200.0)")
+        val2 = reader.next()
+        check(abs(val2 - 200.0) < 1e-3, "trace_reader hold: continues holding last")
+    finally:
+        os.unlink(path)
+
+
+def test_trace_reader_latency_source():
+    """LatencyTraceReader.LATENCY_SOURCE is 'trace_replay_codriving_4090'."""
+    check(LatencyTraceReader.LATENCY_SOURCE == 'trace_replay_codriving_4090',
+          "LatencyTraceReader.LATENCY_SOURCE == 'trace_replay_codriving_4090'")
+
+
+def test_trace_driven_aligner_delta_varies():
+    """With trace reader, aligner gets varying Delta = ceil(tau/50) each call."""
+    # trace: [20ms->1, 108ms->3, 219ms->5, 50ms->1, 300ms->6]
+    taus = [20.0, 108.0, 219.0, 50.0, 300.0]
+    expected_deltas = [1, 3, 5, 1, 6]
+    with tempfile.NamedTemporaryFile(mode='w', suffix='.csv', delete=False) as tf:
+        path = tf.name
+    try:
+        _write_trace_csv(path, taus)
+        reader = LatencyTraceReader(path, cycle=True)
+        aligner = RsuLatencyAligner()
+        for step, (expected_delta) in enumerate(expected_deltas):
+            tau = reader.next()
+            delta = aligner.submit(step, payload="rsu_%d" % step,
+                                   latency_ms=tau,
+                                   latency_source=LatencyTraceReader.LATENCY_SOURCE)
+            check(delta == expected_delta,
+                  "trace-driven aligner step=%d tau=%.0fms -> Delta=%d" %
+                  (step, tau, expected_delta))
+    finally:
+        os.unlink(path)
+
+
 if __name__ == "__main__":
     test_latency_to_delay()
     test_zero_delay_passthrough()
     test_injected_delay_lag()
     test_zoh_when_no_new_result()
     test_ego_never_held_is_caller_contract()
+    # ★ R-3 trace-reader tests
+    test_trace_reader_basic()
+    test_trace_reader_cycle()
+    test_trace_reader_hold_last()
+    test_trace_reader_latency_source()
+    test_trace_driven_aligner_delta_varies()
     print("\nALL TESTS PASSED")
