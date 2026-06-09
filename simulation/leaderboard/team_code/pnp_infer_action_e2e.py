@@ -523,7 +523,8 @@ class PnP_infer():
 		# When simulation.trace_collect_out is set (R-1 collect run), the perception
 		# forward is wrapped with CUDA-Event timing each frame.  Warmup calls
 		# (simulation.trace_collect_warmup, default=20) are excluded from the CSV.
-		# 口径: CUDA-Event around to_device→post_process (forward-only, no IPC).
+		# 口径: CUDA-Event around to_device→post_process (forward+postproc,
+		#        excl voxelize/IPC). NOT "forward-only" — includes NMS/post_process.
 		# latency_ms_source = 'trace_replay_codriving_4090' (same tag as trace mode).
 		self._trace_collect_out    = sim_cfg.get('trace_collect_out', None)
 		self._trace_collect_warmup = int(sim_cfg.get('trace_collect_warmup', 20))
@@ -592,7 +593,8 @@ class PnP_infer():
 
 		Called after every timed forward pass so the trace is persisted
 		incrementally (survives SIGKILL mid-run).  §3.8 R-1.
-		口径: CUDA-Event forward-only around to_device → post_process.
+		口径: CUDA-Event around to_device → post_process (forward+postproc,
+		excl voxelize/IPC). NOT "forward-only" — includes NMS/post_process.
 		"""
 		import csv as _csv
 		if not self._trace_collect_out or not self._trace_collect_rows:

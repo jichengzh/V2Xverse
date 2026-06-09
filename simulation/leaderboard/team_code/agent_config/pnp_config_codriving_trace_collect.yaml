@@ -34,7 +34,7 @@ simulation:
     # - NO latency injection (run as real-time, no frame delay injected)
     # - trace_collect_out: path where (call_idx, tau_ms) CSV is written incrementally
     # - trace_collect_warmup: first N calls excluded from CSV (cold GPU, default=20)
-    # - 口径: CUDA-Event around to_device → post_process (forward-only, no IPC)
+    # - 口径: CUDA-Event around to_device → post_process (forward+postproc, excl voxelize/IPC)
     trace_collect_out: results/rsu_latency_trace.csv
     trace_collect_warmup: 20
 

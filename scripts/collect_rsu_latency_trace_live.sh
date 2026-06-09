@@ -29,8 +29,20 @@ SCEN_CONFIG="_1"
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 cd "$REPO" || { echo "[ABORT] cannot cd to $REPO"; exit 2; }
 
-AGENT_CONFIG="pnp_config_codriving_trace_collect"
+AGENT_CONFIG="codriving_trace_collect"   # eval_driving_e2e.sh prepends pnp_config_ automatically
 TRACE_OUT="results/rsu_latency_trace.csv"
+
+# ── conda env: V2Xverse requires Python 3.7 + CARLA 0.9.10 ──────────────────
+# Prepend v2xverse bin so `python` resolves to Python 3.7 (not base 3.13).
+# Must be set BEFORE eval_driving_e2e.sh is sourced.
+V2XVERSE_PY_BIN="/home/jichengzhi/miniconda3/envs/v2xverse/bin"
+if [ -d "$V2XVERSE_PY_BIN" ]; then
+    export PATH="$V2XVERSE_PY_BIN:$PATH"
+    echo "[r1] Python env: $("$V2XVERSE_PY_BIN/python" --version 2>&1)"
+else
+    echo "[WARN] v2xverse env not found at $V2XVERSE_PY_BIN — using system python"
+fi
+export RECORD_PATH=""  # suppress --record= warning; leaderboard accepts empty
 
 echo "============================================================"
 echo "§3.8 R-1 LIVE τ-TRACE COLLECT"
