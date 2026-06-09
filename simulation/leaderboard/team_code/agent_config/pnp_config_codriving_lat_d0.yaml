@@ -31,6 +31,7 @@ simulation:
     ego_num: 1                     # number of communicating drivable ego vehicles
     skip_frames: 4                 # frame gap before a new driving control signal is generated
     latency_inject_ms: 0          # ★sim-closedloop: inject E7 archive latency (ms) -> Delta=ceil(L/50)
+    l1_control: false              # ★I-1: L1 trajectory tracking on non-inference frames (default false=L0)
 
 perception:
     core_method: 'collaborative_perception'

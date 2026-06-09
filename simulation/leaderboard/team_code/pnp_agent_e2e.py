@@ -452,9 +452,29 @@ class PnP_Agent(autonomous_agent.AutonomousAgent):
             self.spawn_rsu()
         rsu_data = []
 
+        # ★ I-1 L1: call tick() every frame (not just inference frames) so that
+        # target_point and ego pose are always fresh.  L0 path: tick() still only
+        # called on inference frames below (ego_data_l1 is None → skip block
+        # falls back to prev_control as before).
+        _l1_enabled = self.config['simulation'].get('l1_control', False)
+        if _l1_enabled:
+            ego_data_l1 = [
+                self.tick(input_data, vehicle_num)
+                if CarlaDataProvider.get_hero_actor(hero_id=vehicle_num) is not None
+                else None
+                for vehicle_num in range(self.ego_vehicles_num)
+            ]
+        else:
+            ego_data_l1 = None
+
         # If the frame is skipped.
         if self.step % self.config['simulation']['skip_frames'] != 0 and self.step > self.config['simulation']['skip_frames']:
-            # return the previous control signal.   
+            # ★ I-1 L1: non-inference frame with L1 enabled → time-indexed control
+            if _l1_enabled and self.infer._l1_plan_stores is not None:
+                l1_ctrl = self.infer.run_l1_step(ego_data_l1, timestamp)
+                if l1_ctrl:           # non-empty: at least one vehicle has a plan
+                    return l1_ctrl
+            # L0 fallback (L1 disabled, or no plan yet at sim start)
             return self.infer.prev_control
 
         # capture a list of sensor data from rsu.
@@ -469,13 +489,18 @@ class PnP_Agent(autonomous_agent.AutonomousAgent):
                 else:
                     rsu_data.append(None)
 
-        # capture a list of sensor data from ego vehicles 
-        ego_data = [
-            self.tick(input_data, vehicle_num)
-            if CarlaDataProvider.get_hero_actor(hero_id=vehicle_num) is not None
-            else None
-            for vehicle_num in range(self.ego_vehicles_num)
-        ]
+        # capture a list of sensor data from ego vehicles.
+        # ★ I-1 L1: reuse already-captured tick data from above (inference frame);
+        # L0 path: tick() called here as before.
+        if ego_data_l1 is not None:
+            ego_data = ego_data_l1   # reuse: don't call tick() twice
+        else:
+            ego_data = [
+                self.tick(input_data, vehicle_num)
+                if CarlaDataProvider.get_hero_actor(hero_id=vehicle_num) is not None
+                else None
+                for vehicle_num in range(self.ego_vehicles_num)
+            ]
 
         control_all = []
 

@@ -518,6 +518,20 @@ class PnP_infer():
 			self._latency_source_tag = 'measured_in_carla'
 
 		############
+		###### ★ I-1 L1 trajectory tracking plan store
+		############
+		# When simulation.l1_control: true, non-inference frames use L1 (world-frame
+		# waypoint anchor + time-indexed speed) instead of L0 (frozen prev_control).
+		# One L1PlanStore per ego vehicle; updated each inference frame in
+		# generate_action_from_model_output(); read each tick in run_l1_step().
+		self._l1_plan_stores = None   # None → L0 path (backward compatible)
+		if sim_cfg.get('l1_control', False):
+			from team_code.closedloop.l1_trajectory_controller import L1PlanStore
+			self._l1_plan_stores = [L1PlanStore() for _ in range(self.ego_vehicles_num)]
+			print("[pnp_infer] ★ L1 trajectory tracking enabled (%d ego vehicle(s))"
+				  % self.ego_vehicles_num)
+
+		############
 		###### τ-trace collection (§3.8 R-1: measure real per-call perception τ)
 		############
 		# When simulation.trace_collect_out is set (R-1 collect run), the perception
@@ -939,6 +953,18 @@ class PnP_infer():
 			# get the data for current vehicle
 			pred_waypoints = np.around(pred_waypoints_total[ego_i].detach().cpu().numpy(), decimals=2)
 
+			# ★ I-1 L1: anchor inference-frame ego-local waypoints to GPS-metric world frame.
+			# Stored in L1PlanStore; replayed at every tick in run_l1_step() via world→local.
+			# measurements['theta'] is raw compass; l1_trajectory_controller uses theta+π/2 internally.
+			if self._l1_plan_stores is not None:
+				_m = car_data_raw[ego_i]['measurements']
+				self._l1_plan_stores[ego_i].update(
+					pred_waypoints,           # (10, 2) ego-local BEV frame
+					_m['gps_x'], _m['gps_y'],
+					_m['theta'],              # compass (radians)
+					timestamp,               # CARLA game time at this inference frame
+				)
+
 			route_info = {
 				'speed': car_data_raw[ego_i]['measurements']["speed"],
 				'waypoints': pred_waypoints,
@@ -1071,8 +1097,81 @@ class PnP_infer():
 		
 		if SAVE_PATH is not None:
 			self.save(tick_data, step)
-		
+
 		return control_all
+
+	# ── ★ I-1 L1 trajectory tracking step (non-inference frames) ─────────────────
+
+	def run_l1_step(self, ego_data, timestamp):
+		"""L1 control for non-inference frames when l1_control=true.
+
+		Called each tick between inference frames.  Uses the world-frame plan
+		anchored at the last inference frame (L1PlanStore) to compute a fresh
+		control command that accounts for plan age (time-indexed desired_speed).
+
+		Parameters
+		----------
+		ego_data : list[dict|None]
+			Per-vehicle tick() output from pnp_agent_e2e (fresh pose + target_point).
+		timestamp : float
+			CARLA game time (seconds), same source as generate_action_from_model_output.
+
+		Returns
+		-------
+		dict {vehicle_idx: carla.VehicleControl}  — same shape as prev_control.
+		Empty dict if all vehicles have no plan yet (→ caller falls back to prev_control).
+
+		口径: I-1 / L1 / non-inference frame; no GPU, no model forward pass.
+		"""
+		from team_code.closedloop.l1_trajectory_controller import DT_PER_WP, N_WP
+		control_out = {}
+		ego_i = -1
+		for count_i in range(self.ego_vehicles_num):
+			if ego_data[count_i] is None:
+				continue
+			ego_i += 1
+			store = self._l1_plan_stores[ego_i]
+			if not store.has_plan:
+				# No plan yet (sim start / first inference not yet run) → L0 fallback
+				continue
+
+			m = ego_data[count_i]['measurements']
+			gps_x    = m['gps_x']
+			gps_y    = m['gps_y']
+			theta    = m['theta']         # compass; l1_trajectory_controller uses theta+π/2 internally
+			speed    = m['speed']
+			target   = m['target_point']  # fresh global-route target point from this tick()
+
+			wp_local, dt = store.get_local_ref(gps_x, gps_y, theta, timestamp)
+
+			# Slice waypoints from time-indexed position so controller sees
+			# the upcoming portion of the plan (not the already-passed portion).
+			# lo ≤ N_WP-2 ensures at least 2 waypoints remain (needed by controller).
+			lo = min(int(dt / DT_PER_WP), N_WP - 2)
+			wp_shifted = wp_local[lo:]    # (N_WP - lo, 2), at least 2 rows
+
+			route_info = {
+				'speed':        speed,
+				'waypoints':    wp_shifted,   # time-indexed slice → speed decays with age
+				'target':       target,       # fresh → steering tracks current route
+				'route_length': 0,
+				'route_time':   0,
+				'drive_length': 0,
+				'drive_time':   0,
+			}
+			steer, throttle, brake, _ = self.controller[ego_i].run_step(route_info)
+			if brake < 0.05:
+				brake = 0.0
+			if brake > 0.1:
+				throttle = 0.0
+
+			ctrl = carla.VehicleControl()
+			ctrl.steer    = float(steer)
+			ctrl.throttle = float(throttle)
+			ctrl.brake    = float(brake)
+			control_out[count_i] = ctrl
+
+		return control_out
 
 
 	def save(self, tick_data, frame):
