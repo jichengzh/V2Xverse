@@ -99,6 +99,13 @@ class PnP_Agent(autonomous_agent.AutonomousAgent):
         self.config = yaml.load(open(path_to_conf_file),Loader=yaml.Loader)
         self.use_semantic = self.config['perception'].get('use_semantic', False)
         print('if use semantic?', self.use_semantic)
+
+        # ★sim-closedloop C-5: no-RSU (ego-only) control arm. When true, the RSU
+        # spawn + capture is gated off and rsu_data is forced empty so the
+        # collaborative fusion degrades to ego-only (design §4.A-③). This is the
+        # "no roadside" lower bound, NOT an infinite-latency stale-RSU case.
+        self.disable_rsu = bool(self.config.get('simulation', {}).get('disable_rsu', False))
+        print('[C-5] disable_rsu (no-roadside ego-only arm)?', self.disable_rsu)
         
         # load perception model and dataloader
         perception_hypes = yaml_utils.load_yaml(self.config['perception']['perception_model_dir'])
@@ -440,8 +447,9 @@ class PnP_Agent(autonomous_agent.AutonomousAgent):
             self._init()
         self.step += 1
 
-        # spawn the rsu.
-        self.spawn_rsu()
+        # spawn the rsu. ★C-5: skip entirely in no-roadside arm.
+        if not self.disable_rsu:
+            self.spawn_rsu()
         rsu_data = []
 
         # If the frame is skipped.
@@ -449,8 +457,10 @@ class PnP_Agent(autonomous_agent.AutonomousAgent):
             # return the previous control signal.   
             return self.infer.prev_control
 
-        # capture a list of sensor data from rsu
-        if self.step % self.config['RSU']['change_rsu_frame'] != 0:
+        # capture a list of sensor data from rsu.
+        # ★C-5: in no-roadside arm rsu_data stays [] -> downstream L950
+        # `if len(rsu_data_raw)>0` skips the fusion branch (ego-only).
+        if not self.disable_rsu and self.step % self.config['RSU']['change_rsu_frame'] != 0:
             for vehicle_num in range(self.ego_vehicles_num):
                 if CarlaDataProvider.get_hero_actor(hero_id=vehicle_num) is not None:
                     rsu_data.append(
