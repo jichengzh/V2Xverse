@@ -126,15 +126,22 @@ gpu_guard() {
 # -----------------------------------------------------------------------------
 write_inject_config() {
     local L="$1"
-    local name="codriving_lat_d${L}"
+    # Use a DISTINCT generated-config namespace so the output never collides with
+    # the template (BASE_CONFIG = pnp_config_codriving_lat_d0.yaml). For L=0 the
+    # old name 'codriving_lat_d0' aliased the template, and `sed BASE > BASE`
+    # truncated it to empty. 'codriving_sweep_d<L>' is collision-free.
+    local name="codriving_sweep_d${L}"
     local out="$AGENT_DIR/pnp_config_${name}.yaml"
+    if [ "$out" -ef "$BASE_CONFIG" ]; then
+        echo "[ABORT] generated config $out aliases the template $BASE_CONFIG"; exit 4
+    fi
     # replace the latency_inject_ms value (keep indentation + trailing comment)
     sed -E "s/^([[:space:]]*latency_inject_ms:)[[:space:]]*[0-9]+.*$/\1 ${L}          # ★sweep-injected (design §4.A)/" \
         "$BASE_CONFIG" > "$out"
-    # sanity: the field must now equal L
+    # sanity: the line must exist AND the field must now equal L
     local got
     got=$(grep -E "^[[:space:]]*latency_inject_ms:" "$out" | grep -oE '[0-9]+' | head -1)
-    if [ "$got" != "$L" ]; then
+    if [ -z "$got" ] || [ "$got" != "$L" ]; then
         echo "[ABORT] config injection failed: wanted ${L} got '${got}' in $out"; exit 4
     fi
     echo "$name"

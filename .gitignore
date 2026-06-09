@@ -264,3 +264,6 @@ opencood/hypes_yaml/opv2v/heter
 ./vscode
 results/
 checkpoints/
+
+# sweep-generated per-arm agent configs (regenerated each run, not tracked)
+simulation/leaderboard/team_code/agent_config/pnp_config_codriving_sweep_d*.yaml
