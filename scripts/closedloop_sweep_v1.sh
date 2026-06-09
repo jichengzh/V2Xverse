@@ -42,7 +42,7 @@ fi
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 cd "$REPO" || { echo "[ABORT] cannot cd to repo $REPO"; exit 2; }
 
-ROUTES=(0 5 13 21 28 100)                  # 6 routes (design §4.B candidate set)
+ROUTES=(0 146 28 160 141 135)             # 6 routes (design §4.B, junction-geometry selected)
 INJECT_MS=(0 50 108 150 219 300 500)       # 7 injected-latency arms (§4.A)
 # 8th arm = no-roadside (C-5 disable_rsu:true), handled separately below.
 
