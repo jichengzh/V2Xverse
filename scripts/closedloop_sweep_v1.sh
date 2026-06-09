@@ -84,12 +84,17 @@ SCEN_CONFIG="_1"                            # scenario_parameter_1.yaml (smoke-v
 AGENT_DIR="simulation/leaderboard/team_code/agent_config"
 BASE_CONFIG="$AGENT_DIR/pnp_config_codriving_lat_d0.yaml"   # template (has sim block)
 NORSU_CONFIG="$AGENT_DIR/pnp_config_codriving_norsu.yaml"   # C-5 canonical no-RSU
+# SWEEP_CSV is the canonical full-table output. Each instance also writes a
+# per-PORT shard so parallel fan-out doesn't race on one file; the final
+# aggregate re-scans ALL result dirs on disk (route/arm keyed) -> the canonical
+# table is correct regardless of which instance writes it last.
 SWEEP_CSV="results/closedloop_sweep_v1.csv"
-FAIL_LOG="results/sweep_failures.log"
+SWEEP_CSV_SHARD="results/closedloop_sweep_v1_p${PORT}.csv"
+FAIL_LOG="results/sweep_failures_p${PORT}.log"   # per-PORT (no cross-instance truncate)
 AGG="scripts/closedloop_aggregate_v1.py"
 
 mkdir -p results
-: > "$FAIL_LOG"   # truncate failure log for this sweep
+: > "$FAIL_LOG"   # truncate THIS instance's failure log
 echo "[sweep] repo=$REPO render_gpu=$RENDER_GPU infer_gpu=$INFER_GPU port=$PORT"
 echo "[sweep] routes=${ROUTES[*]}  arms=ms{${INJECT_MS[*]}}+norsu  scen=$SCEN_CONFIG"
 echo "[sweep] isolation=$ISOLATION_TAG (single_card_shared=injected-only / separate_gpu=isolated)"
@@ -129,8 +134,9 @@ write_inject_config() {
     # Use a DISTINCT generated-config namespace so the output never collides with
     # the template (BASE_CONFIG = pnp_config_codriving_lat_d0.yaml). For L=0 the
     # old name 'codriving_lat_d0' aliased the template, and `sed BASE > BASE`
-    # truncated it to empty. 'codriving_sweep_d<L>' is collision-free.
-    local name="codriving_sweep_d${L}"
+    # truncated it to empty. Namespaced by PORT too, so PARALLEL instances (one
+    # per GPU/port) never clobber each other's per-arm config mid-run.
+    local name="codriving_sweep_p${PORT}_d${L}"
     local out="$AGENT_DIR/pnp_config_${name}.yaml"
     if [ "$out" -ef "$BASE_CONFIG" ]; then
         echo "[ABORT] generated config $out aliases the template $BASE_CONFIG"; exit 4
@@ -152,7 +158,9 @@ write_inject_config() {
 # -----------------------------------------------------------------------------
 start_carla() {
     echo "[carla] launching on GPU $RENDER_GPU port $PORT ..."
-    CUDA_VISIBLE_DEVICES=$RENDER_GPU \
+    # setsid -> CARLA gets its own process group so teardown can kill the whole
+    # group (launcher + shipping-binary child) by -PGID without touching siblings.
+    CUDA_VISIBLE_DEVICES=$RENDER_GPU setsid \
         ./external_paths/carla_root/CarlaUE4.sh \
         --world-port="$PORT" -prefer-nvidia -opengl -RenderOffScreen \
         > "results/carla_render_${PORT}.log" 2>&1 &
@@ -178,10 +186,20 @@ PY
 # teardown : hard-kill CARLA + evaluator, free the port (design §2.5 B-3 / §4.E)
 # -----------------------------------------------------------------------------
 teardown() {
-    pkill -9 -f "leaderboard_evaluator_parameter" 2>/dev/null
-    pkill -9 -f "CarlaUE4-Linux-Shipping" 2>/dev/null
-    pkill -9 -f "CarlaUE4.sh" 2>/dev/null
-    [ -n "${CARLA_PID:-}" ] && kill -9 "$CARLA_PID" 2>/dev/null
+    # ★PORT-SCOPED: only kill THIS instance's CARLA + evaluator, identified by
+    # the world-port / --port=$PORT on their command lines. A blanket
+    # `pkill -f CarlaUE4` would cross-kill sibling instances on other GPUs/ports
+    # during parallel fan-out. CARLA shipping binary carries '--world-port=$PORT';
+    # evaluator carries '--port=$PORT'.
+    pkill -9 -f "leaderboard_evaluator_parameter.*--port=${PORT}\b" 2>/dev/null
+    pkill -9 -f "CarlaUE4.*world-port=${PORT}\b" 2>/dev/null
+    pkill -9 -f "CarlaUE4.sh.*world-port=${PORT}\b" 2>/dev/null
+    # also kill the tracked launcher PID's whole process group (covers the
+    # CarlaUE4.sh -> CarlaUE4-Linux-Shipping child if the port match missed).
+    if [ -n "${CARLA_PID:-}" ]; then
+        kill -9 -- "-${CARLA_PID}" 2>/dev/null   # process group (set via setsid)
+        kill -9 "$CARLA_PID" 2>/dev/null
+    fi
     CARLA_PID=""
     sleep 5   # let the RPC + TM ports release before the next arm
 }
@@ -264,10 +282,15 @@ for rid in "${ROUTES[@]}"; do
     teardown
 done
 
-# ---- aggregate all arms -> single CSV ----
-echo "[sweep] aggregating -> $SWEEP_CSV (isolation=$ISOLATION_TAG)"
+# ---- aggregate -> per-instance shard + canonical full table ----
+# The aggregator scans ALL result dirs on disk keyed by (route,arm), so it is
+# idempotent across parallel instances: whoever runs it last produces the
+# correct complete table. The per-PORT shard is this instance's own view.
+echo "[sweep] aggregating shard -> $SWEEP_CSV_SHARD (isolation=$ISOLATION_TAG)"
+python3 "$AGG" --results-root results --out "$SWEEP_CSV_SHARD" --isolation "$ISOLATION_TAG"
+echo "[sweep] aggregating canonical full table -> $SWEEP_CSV"
 python3 "$AGG" --results-root results --out "$SWEEP_CSV" --isolation "$ISOLATION_TAG"
 
-echo "[sweep] DONE. csv=$SWEEP_CSV failures=$FAIL_LOG"
+echo "[sweep] DONE. csv=$SWEEP_CSV shard=$SWEEP_CSV_SHARD failures=$FAIL_LOG"
 echo "[sweep] (failures, if any):"
 cat "$FAIL_LOG" 2>/dev/null | sed 's/^/    /'
