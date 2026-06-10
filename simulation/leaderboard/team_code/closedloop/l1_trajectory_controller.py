@@ -139,17 +139,36 @@ def l1_desired_speed(wp_local: np.ndarray, dt: float, max_speed: float) -> float
 # ── plan store ────────────────────────────────────────────────────────────────
 
 class L1PlanStore:
-    """Stores the most recent inference-time plan in world frame.
+    """Stores inference-time plans (world frame) with τ_ego availability delay.
 
     Updated once per inference frame (every skip_frames ticks) inside
     generate_action_from_model_output().  Read at every CARLA tick in
     run_l1_step() for L1 non-inference frames.
 
+    ★ I-2 τ_ego injection
+    ----------------------
+    Each plan computed at inference time t_anchor becomes ACTIVE only at
+    t_available = t_anchor + tau_ego_s.  Between an inference and that plan's
+    availability, the controller keeps tracking the previous (older) active
+    plan — physically: "frame k executes the plan derived from frame k−Δ_ego's
+    ego perception" (sim_ego_rsu_latency_strategy_v1.md §2/§3 I-2).
+
+    tau_ego_s = 0.0  → t_available = t_anchor → plan active immediately →
+                       byte-identical to the I-1 (no-delay) behaviour.
+    tau_ego_s > 0    → Δ_ego = ceil(tau_ego_s / tick_dt) frames of staleness.
+
+    select_active(t_now) MUST be called once per tick before reading
+    desired_speed / active_t_anchor / get_local_ref (run_l1_step does this).
+
     Thread safety: CARLA sync mode is single-threaded; no locking needed.
     """
 
-    def __init__(self) -> None:
-        self._plan: Optional[dict] = None
+    _MAX_BUFFER = 16   # keep at most this many recent plans (bounds memory)
+
+    def __init__(self, tau_ego_s: float = 0.0) -> None:
+        self._tau_ego_s: float = max(float(tau_ego_s), 0.0)
+        self._buffer: list = []           # list[dict], ascending t_anchor
+        self._active: Optional[dict] = None
 
     # ── write (inference frame) ──────────────────────────────────────────────
 
@@ -162,7 +181,7 @@ class L1PlanStore:
         t_anchor: float,
         max_speed: float = 5.0,
     ) -> None:
-        """Anchor ego-local waypoints to world frame and store with timestamp.
+        """Anchor ego-local waypoints to world frame and buffer with τ_ego delay.
 
         Parameters
         ----------
@@ -188,16 +207,40 @@ class L1PlanStore:
         _disp = np.linalg.norm(_wp, ord=2, axis=1)          # (N_WP,)
         _v = float(np.mean(np.diff(_disp)[:3])) * float(max_speed)
 
-        self._plan = {
+        plan = {
             'waypoints_world': wp_world,       # (10, 2) world frame
             'desired_speed':   max(_v, 0.0),   # ★ V2: frozen scalar (m/s)
             'gps_x': gps_x,
             'gps_y': gps_y,
             'theta': theta,
             't_anchor': t_anchor,
+            't_available': t_anchor + self._tau_ego_s,   # ★ I-2 τ_ego delay
         }
+        self._buffer.append(plan)
+        if len(self._buffer) > self._MAX_BUFFER:
+            self._buffer = self._buffer[-self._MAX_BUFFER:]
 
-    # ── read (every tick) ────────────────────────────────────────────────────
+    # ── activation selection (once per tick) ─────────────────────────────────
+
+    def select_active(self, t_now: float) -> bool:
+        """Pick the most recent plan that is available (t_available ≤ t_now).
+
+        Sets self._active.  Returns True iff an active plan exists.
+        Plans not yet available (τ_ego still elapsing) are skipped, so the
+        controller naturally holds the previous active plan (ZOH on ego path).
+        """
+        active = None
+        for plan in self._buffer:
+            if plan['t_available'] <= t_now:
+                # buffer is append-ordered by t_anchor; last qualifying wins
+                if active is None or plan['t_anchor'] >= active['t_anchor']:
+                    active = plan
+        if active is not None:
+            self._active = active
+        # else: keep previous self._active (ZOH); None only before first arrival
+        return self._active is not None
+
+    # ── read (every tick, after select_active) ───────────────────────────────
 
     def get_local_ref(
         self,
@@ -206,37 +249,43 @@ class L1PlanStore:
         theta: float,
         t_now: float,
     ) -> Tuple[Optional[np.ndarray], float]:
-        """Convert active plan to current ego-local frame.
+        """Convert the ACTIVE plan to current ego-local frame.
 
         Returns
         -------
         wp_local : (10, 2) or None
             All 10 waypoints in current ego-local frame.
-            None if no plan is available yet (sim start).
+            None if no plan is active yet (sim start / τ_ego not elapsed).
         dt : float
-            Seconds elapsed since plan was anchored (t_now - t_anchor).
+            Seconds elapsed since the active plan was anchored
+            (t_now - t_anchor), i.e. includes the τ_ego staleness.
         """
-        if self._plan is None:
+        if self._active is None:
             return None, 0.0
-        dt = max(t_now - self._plan['t_anchor'], 0.0)
+        dt = max(t_now - self._active['t_anchor'], 0.0)
         wp_local = world_to_ego_local(
-            self._plan['waypoints_world'], gps_x, gps_y, theta
+            self._active['waypoints_world'], gps_x, gps_y, theta
         )
         return wp_local, dt
 
     @property
     def has_plan(self) -> bool:
-        """True after the first inference frame has stored a plan."""
-        return self._plan is not None
+        """True once an active plan exists (after select_active)."""
+        return self._active is not None
+
+    @property
+    def active_t_anchor(self) -> float:
+        """t_anchor (CARLA game time) of the active plan; NaN if none."""
+        return self._active['t_anchor'] if self._active is not None else float('nan')
 
     @property
     def desired_speed(self) -> float:
-        """Desired speed frozen at the last inference frame (m/s).
+        """Desired speed frozen at the ACTIVE plan's inference frame (m/s).
 
-        Computed from fresh ego-local waypoints (L0-proven formula, dt=0):
-            mean(np.diff(norms(wp_ego))[:3]) * max_speed
-        Returns 0.0 if no plan has been stored yet.
+        With τ_ego>0 this is the speed from an older (Δ_ego-stale) inference,
+        so the ego reacts to speed changes Δ_ego frames late.
+        Returns 0.0 if no plan is active yet.
         """
-        if self._plan is None:
+        if self._active is None:
             return 0.0
-        return self._plan.get('desired_speed', 0.0)
+        return self._active.get('desired_speed', 0.0)

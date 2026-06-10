@@ -136,14 +136,15 @@ test_desired_speed_monotone()
 # ── V0-5: L1PlanStore update/get_local_ref ─────────────────────────────────
 
 def test_plan_store():
-    store = L1PlanStore()
+    store = L1PlanStore()   # tau_ego=0 (default) → no delay
     check(not store.has_plan, "V0-5 fresh store has no plan")
 
     # Anchor a plan at pose A
     wp_ego = np.random.randn(N_WP, 2)
     gps_x, gps_y, theta, t_anchor = 10.0, 20.0, 0.5, 1.0
     store.update(wp_ego, gps_x, gps_y, theta, t_anchor)
-    check(store.has_plan, "V0-5 has_plan after update")
+    store.select_active(t_anchor)   # ★ I-2: activate (tau_ego=0 → immediate)
+    check(store.has_plan, "V0-5 has_plan after update+select")
 
     # Query at same pose, same time → should recover original waypoints
     wp_out, dt = store.get_local_ref(gps_x, gps_y, theta, t_anchor)
@@ -153,17 +154,20 @@ def test_plan_store():
 
     # Query 0.3s later (dt=0.3) at slightly different pose
     t_now = t_anchor + 0.3
+    store.select_active(t_now)
     wp_out2, dt2 = store.get_local_ref(gps_x + 1.0, gps_y + 0.5, theta + 0.05, t_now)
     check(abs(dt2 - 0.3) < 1e-9, "V0-5 dt=0.3 after 0.3s", f"got dt={dt2}")
     check(wp_out2 is not None and wp_out2.shape == (N_WP, 2), "V0-5 wp shape (N_WP, 2)", f"got {wp_out2.shape}")
 
     # Query at same pose (anchor) at later time → dt grows
+    store.select_active(t_anchor + 1.8)
     _, dt3 = store.get_local_ref(gps_x, gps_y, theta, t_anchor + 1.8)
     check(abs(dt3 - 1.8) < 1e-9, "V0-5 dt=1.8 at +1.8s")
 
-    # Second update replaces old plan
+    # Second update replaces old plan (tau_ego=0 → newest immediately active)
     wp_ego2 = np.random.randn(N_WP, 2) + 5.0
     store.update(wp_ego2, gps_x, gps_y, theta, t_anchor + 2.0)
+    store.select_active(t_anchor + 2.0)
     wp_new, _ = store.get_local_ref(gps_x, gps_y, theta, t_anchor + 2.0)
     max_err2 = float(np.max(np.abs(wp_new - wp_ego2)))
     check(max_err2 < 1e-5, "V0-5 second update replaces plan", f"max_err={max_err2:.2e}")
@@ -240,6 +244,7 @@ def test_desired_speed_matches_l0_formula():
         # Store via L1PlanStore
         store = L1PlanStore()
         store.update(wp_ego, 0.0, 0.0, 0.0, 0.0, max_speed)
+        store.select_active(0.0)   # ★ I-2: activate (tau_ego=0)
 
         err = abs(store.desired_speed - v_l0)
         check(err < 1e-9, f"V0-7 desired_speed==L0 (trial {trial})", f"err={err:.2e}")
@@ -248,6 +253,7 @@ def test_desired_speed_matches_l0_formula():
     wp_zero = np.zeros((N_WP, 2))
     store_z = L1PlanStore()
     store_z.update(wp_zero, 0.0, 0.0, 0.0, 0.0, max_speed)
+    store_z.select_active(0.0)
     check(store_z.desired_speed == 0.0, "V0-7 zero waypoints → desired_speed=0")
 
     # Edge: no plan → desired_speed=0
@@ -402,6 +408,67 @@ def test_pid_controller_isolation():
 
 test_pid_controller_isolation()
 check(True, "V0-9 PID isolation: infer_ctrl unaffected by 120 L1 calls; l1_ctrl self-modified PASS")
+
+
+# ── V0-10: I-2 τ_ego plan-availability delay (Δ_ego staleness) ──────────────
+#
+# Verifies the τ_ego injection mechanism (sim_ego_rsu_latency_strategy_v1 §3 I-2):
+#   plan computed at t_anchor becomes active only at t_anchor + tau_ego_s.
+#   Before that, the PREVIOUS active plan is held (ZOH on the ego path) →
+#   "frame k executes the plan from frame k−Δ_ego".
+
+def test_tau_ego_delay():
+    tick = 0.05                      # CARLA 20Hz
+    tau = 0.20                       # 200ms → Δ_ego = 4 frames
+    store = L1PlanStore(tau_ego_s=tau)
+    gx, gy, th = 0.0, 0.0, 0.0
+
+    # plan A anchored at t=1.00  → available at 1.20
+    wpA = np.cumsum(np.abs(np.random.RandomState(1).randn(N_WP, 2)) * 0.3 + 0.1, axis=0)
+    store.update(wpA, gx, gy, th, 1.00, 5.0)
+
+    # Before tau elapses (t=1.00..1.15): NO plan active yet (none available)
+    for k, t in enumerate([1.00, 1.05, 1.10, 1.15]):
+        active = store.select_active(t)
+        check(not active, f"V0-10 tau_ego: plan A not active at t={t:.2f} (<1.20)")
+
+    # plan B anchored at t=1.20 → available at 1.40
+    wpB = np.cumsum(np.abs(np.random.RandomState(2).randn(N_WP, 2)) * 0.3 + 0.1, axis=0)
+    store.update(wpB, gx, gy, th, 1.20, 5.0)
+
+    # At t=1.20 (= A.t_available): A becomes active, NOT B (B available at 1.40)
+    store.select_active(1.20)
+    check(store.has_plan, "V0-10 plan A active at t=1.20 (A.t_available)")
+    check(abs(store.active_t_anchor - 1.00) < 1e-9,
+          "V0-10 active plan is A (anchor=1.00), B held back by tau_ego",
+          f"got anchor={store.active_t_anchor}")
+    # dt reflects A's age = 1.20-1.00 = 0.20s = τ_ego staleness
+    _, dt = store.get_local_ref(gx, gy, th, 1.20)
+    check(abs(dt - 0.20) < 1e-9, "V0-10 active plan dt == tau_ego (Δ_ego stale)", f"dt={dt}")
+
+    # At t=1.35 (still <1.40): B not yet active → A still held (ZOH)
+    store.select_active(1.35)
+    check(abs(store.active_t_anchor - 1.00) < 1e-9,
+          "V0-10 A held via ZOH until B available", f"got anchor={store.active_t_anchor}")
+
+    # At t=1.40 (= B.t_available): B activates
+    store.select_active(1.40)
+    check(abs(store.active_t_anchor - 1.20) < 1e-9,
+          "V0-10 plan B active at t=1.40 (B.t_available)", f"got anchor={store.active_t_anchor}")
+
+    # τ_ego=0 equivalence: newest plan immediately active (== I-1 baseline)
+    store0 = L1PlanStore(tau_ego_s=0.0)
+    store0.update(wpA, gx, gy, th, 2.00, 5.0)
+    store0.select_active(2.00)
+    check(abs(store0.active_t_anchor - 2.00) < 1e-9,
+          "V0-10 tau_ego=0 → newest plan active immediately (I-1 baseline preserved)")
+    store0.update(wpB, gx, gy, th, 2.00, 5.0)   # same-time newer plan
+    store0.select_active(2.00)
+    _, dt0 = store0.get_local_ref(gx, gy, th, 2.00)
+    check(abs(dt0) < 1e-9, "V0-10 tau_ego=0 → dt=0 (no staleness)")
+
+test_tau_ego_delay()
+check(True, "V0-10 τ_ego delay: Δ_ego=4 staleness + ZOH hold + τ_ego=0 baseline PASS")
 
 
 # ── summary ────────────────────────────────────────────────────────────────

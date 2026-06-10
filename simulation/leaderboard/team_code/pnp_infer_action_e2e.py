@@ -528,7 +528,17 @@ class PnP_infer():
 		self._l1_controllers = None   # ★ Fix-D: isolated PID instances for L1 ticks
 		if sim_cfg.get('l1_control', False):
 			from team_code.closedloop.l1_trajectory_controller import L1PlanStore
-			self._l1_plan_stores = [L1PlanStore() for _ in range(self.ego_vehicles_num)]
+			# ★ I-2 τ_ego injection: ego self-inference latency → plan availability delay.
+			#   tau_ego_ms = 0 (default) → no delay → byte-identical to I-1 baseline.
+			#   tick_dt = 1/20s = 50ms (CARLA sync mode); Δ_ego = ceil(tau_ego_ms/50).
+			self._tau_ego_ms = float(sim_cfg.get('tau_ego_ms', 0.0))
+			_tau_ego_s = self._tau_ego_ms / 1000.0
+			self._l1_plan_stores = [L1PlanStore(tau_ego_s=_tau_ego_s)
+			                        for _ in range(self.ego_vehicles_num)]
+			if self._tau_ego_ms > 0:
+				import math as _math_l1
+				print("[pnp_infer] ★ I-2 τ_ego=%.0fms → Δ_ego=%d frames (ego plan delayed)"
+				      % (self._tau_ego_ms, _math_l1.ceil(self._tau_ego_ms / 50.0)))
 			# ★ Fix-D: create SEPARATE V2X_Controller instances for L1 non-inference ticks.
 			# Rationale: V2X_Controller.run_step() mutates 4 rate-sensitive state fields:
 			#   turn_controller._window (deque, n=5)  — integral/derivative, 5Hz→1s, 20Hz→0.25s
@@ -1148,8 +1158,13 @@ class PnP_infer():
 				continue
 			ego_i += 1
 			store = self._l1_plan_stores[ego_i]
+			# ★ I-2: select the τ_ego-delayed active plan for the current sim time.
+			# τ_ego=0 → newest plan immediately active (== I-1 baseline).
+			# τ_ego>0 → plans within the last Δ_ego frames are not yet available,
+			#           so an older plan is held (ego reacts Δ_ego frames late).
+			store.select_active(timestamp)
 			if not store.has_plan:
-				# No plan yet (sim start / first inference not yet run) → L0 fallback
+				# No active plan yet (sim start / τ_ego not elapsed) → L0 fallback
 				continue
 
 			m      = ego_data[count_i]['measurements']
@@ -1170,9 +1185,10 @@ class PnP_infer():
 			# ★ L1-DIAG (optional trace, gated by simulation.l1_debug)
 			_l1_debug = self.config.get('simulation', {}).get('l1_debug', False)
 			if _l1_debug:
-				_dt = max(timestamp - store._plan['t_anchor'], 0.0)
+				_dt = max(timestamp - store.active_t_anchor, 0.0)
 				print(
 					f"[L1DBG] t={timestamp:.2f}s dt={_dt:.3f}s "
+					f"tau_ego={getattr(self,'_tau_ego_ms',0.0):.0f}ms "
 					f"v_frozen={v_frozen:.3f}m/s ego_spd={speed:.2f}m/s "
 					f"spacing={_spacing:.4f}",
 					flush=True

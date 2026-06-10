@@ -56,6 +56,13 @@ gpu_guard() {
     local util mem
     util=$(echo "$line" | cut -d',' -f1 | tr -d ' ')
     mem=$(echo  "$line" | cut -d',' -f2 | tr -d ' ')
+    # SKIP_GPU_GUARD=1: allow shared-GPU runs. Safe for V1 DS/RC validation
+    # (driving-score, NOT latency) — see CLAUDE.md latency-idle discipline applies
+    # only to timing runs. Needs ~8GB free for CARLA+CoDriving single-card.
+    if [ "${SKIP_GPU_GUARD:-0}" = "1" ]; then
+        echo "[guard] SKIP_GPU_GUARD=1 → shared GPU $gid (util=${util}% mem=${mem}MiB) — DS-only run, ok"
+        return 0
+    fi
     if [ "$util" -gt 5 ] || [ "$mem" -gt 50 ]; then
         echo "[ABORT] GPU $gid BUSY (util=${util}% mem=${mem}MiB). Stop."; exit 3
     fi
