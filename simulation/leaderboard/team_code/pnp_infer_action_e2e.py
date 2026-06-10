@@ -525,11 +525,26 @@ class PnP_infer():
 		# One L1PlanStore per ego vehicle; updated each inference frame in
 		# generate_action_from_model_output(); read each tick in run_l1_step().
 		self._l1_plan_stores = None   # None → L0 path (backward compatible)
+		self._l1_controllers = None   # ★ Fix-D: isolated PID instances for L1 ticks
 		if sim_cfg.get('l1_control', False):
 			from team_code.closedloop.l1_trajectory_controller import L1PlanStore
 			self._l1_plan_stores = [L1PlanStore() for _ in range(self.ego_vehicles_num)]
+			# ★ Fix-D: create SEPARATE V2X_Controller instances for L1 non-inference ticks.
+			# Rationale: V2X_Controller.run_step() mutates 4 rate-sensitive state fields:
+			#   turn_controller._window (deque, n=5)  — integral/derivative, 5Hz→1s, 20Hz→0.25s
+			#   speed_controller._window (deque, n=20) — integral/derivative
+			#   stop_steps  — increments when speed<0.2; triggers forced_forward at 100
+			#   forced_forward_steps — 12-step countdown at throttle=0.8
+			# Sharing these with inference-frame controller (called at 5Hz) causes:
+			#   stop_steps accumulates 4× faster → forced_forward at bends → coll_lay
+			#   PID integral corrupted by 20Hz sampling (window covers 0.25s not 1s)
+			# Isolation: inference frames keep self.controller[ego_i] (5Hz, correct);
+			#            L1 frames use self._l1_controllers[ego_i] (own PID, 15Hz, consistent).
+			self._l1_controllers = [V2X_Controller(self.config['control'])
+			                        for _ in range(self.ego_vehicles_num)]
 			print("[pnp_infer] ★ L1 trajectory tracking enabled (%d ego vehicle(s))"
 				  % self.ego_vehicles_num)
+			print("[pnp_infer] ★ Fix-D: isolated L1 controller instances created")
 
 		############
 		###### τ-trace collection (§3.8 R-1: measure real per-call perception τ)
@@ -959,10 +974,11 @@ class PnP_infer():
 			if self._l1_plan_stores is not None:
 				_m = car_data_raw[ego_i]['measurements']
 				self._l1_plan_stores[ego_i].update(
-					pred_waypoints,           # (10, 2) ego-local BEV frame
+					pred_waypoints,                       # (10, 2) ego-local BEV frame
 					_m['gps_x'], _m['gps_y'],
-					_m['theta'],              # compass (radians)
-					timestamp,               # CARLA game time at this inference frame
+					_m['theta'],                          # compass (radians)
+					timestamp,                            # CARLA game time at this inference frame
+					self.config['control']['max_speed'],  # ★ V2: freeze desired_speed
 				)
 
 			route_info = {
@@ -1123,7 +1139,8 @@ class PnP_infer():
 
 		口径: I-1 / L1 / non-inference frame; no GPU, no model forward pass.
 		"""
-		from team_code.closedloop.l1_trajectory_controller import DT_PER_WP, N_WP
+		from team_code.closedloop.l1_trajectory_controller import N_WP
+		import numpy as _np_l1
 		control_out = {}
 		ego_i = -1
 		for count_i in range(self.ego_vehicles_num):
@@ -1135,31 +1152,44 @@ class PnP_infer():
 				# No plan yet (sim start / first inference not yet run) → L0 fallback
 				continue
 
-			m = ego_data[count_i]['measurements']
-			gps_x    = m['gps_x']
-			gps_y    = m['gps_y']
-			theta    = m['theta']         # compass; l1_trajectory_controller uses theta+π/2 internally
-			speed    = m['speed']
-			target   = m['target_point']  # fresh global-route target point from this tick()
+			m      = ego_data[count_i]['measurements']
+			speed  = m['speed']
+			target = m['target_point']   # fresh global-route target → steering
 
-			wp_local, dt = store.get_local_ref(gps_x, gps_y, theta, timestamp)
+			# ★ V2: frozen desired_speed from inference frame (L0-proven formula, no geometric spike)
+			# Synthetic straight-ahead waypoints make the controller recover v_frozen exactly
+			# via mean(diff(norms(wp))[:3]) * max_speed.  Steering uses target (weight=1).
+			v_frozen  = store.desired_speed
+			_max_spd  = self.config['control']['max_speed']
+			_spacing  = v_frozen / _max_spd if _max_spd > 0 else 0.0
+			wp_synth  = _np_l1.column_stack([
+				_np_l1.zeros(N_WP),
+				-_spacing * _np_l1.arange(N_WP),
+			])  # norms=[0,s,2s,...] → diffs=[s,...] → mean*max_speed = v_frozen
 
-			# Slice waypoints from time-indexed position so controller sees
-			# the upcoming portion of the plan (not the already-passed portion).
-			# lo ≤ N_WP-2 ensures at least 2 waypoints remain (needed by controller).
-			lo = min(int(dt / DT_PER_WP), N_WP - 2)
-			wp_shifted = wp_local[lo:]    # (N_WP - lo, 2), at least 2 rows
+			# ★ L1-DIAG (optional trace, gated by simulation.l1_debug)
+			_l1_debug = self.config.get('simulation', {}).get('l1_debug', False)
+			if _l1_debug:
+				_dt = max(timestamp - store._plan['t_anchor'], 0.0)
+				print(
+					f"[L1DBG] t={timestamp:.2f}s dt={_dt:.3f}s "
+					f"v_frozen={v_frozen:.3f}m/s ego_spd={speed:.2f}m/s "
+					f"spacing={_spacing:.4f}",
+					flush=True
+				)
 
 			route_info = {
 				'speed':        speed,
-				'waypoints':    wp_shifted,   # time-indexed slice → speed decays with age
-				'target':       target,       # fresh → steering tracks current route
+				'waypoints':    wp_synth,  # ★ V2: synthetic → encodes v_frozen; steering from target
+				'target':       target,    # fresh → steering tracks current route (weight=1)
 				'route_length': 0,
 				'route_time':   0,
 				'drive_length': 0,
 				'drive_time':   0,
 			}
-			steer, throttle, brake, _ = self.controller[ego_i].run_step(route_info)
+			# ★ Fix-D: use ISOLATED L1 controller (not shared inference controller)
+			# self.controller[ego_i] is only touched on inference frames (5Hz); fully protected.
+			steer, throttle, brake, _ = self._l1_controllers[ego_i].run_step(route_info)
 			if brake < 0.05:
 				brake = 0.0
 			if brake > 0.1:

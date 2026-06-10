@@ -521,7 +521,9 @@ class PnP_Agent(autonomous_agent.AutonomousAgent):
             print('delete model failed')
 
     def clean_rsu_single(self,vehicle_num):
-        self.rsu[vehicle_num].cleanup()
+        # ★ FIX-B: guard against empty self.rsu when disable_rsu=true
+        if vehicle_num < len(self.rsu):
+            self.rsu[vehicle_num].cleanup()
         return
       
     def clean_rsu(self):

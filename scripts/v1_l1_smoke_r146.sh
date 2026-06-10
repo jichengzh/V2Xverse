@@ -128,9 +128,11 @@ try:
     rc = rec.get("scores", {}).get("score_route",    rec.get("score_route",    "?"))
     status = rec.get("status", "?")
     infrac = rec.get("infractions", {})
-    coll_lay = sum(len(v) for k,v in infrac.items() if "layout" in k)
-    coll_veh = sum(len(v) for k,v in infrac.items() if "vehicle" in k)
-    print(f"{tag}: DS={ds}  RC={rc}  status={status}  coll_lay={coll_lay}  coll_veh={coll_veh}")
+    # ★ FIX-A: infraction values are per-km floats (not lists); handle both formats
+    def _c(v): return len(v) if isinstance(v, list) else float(v)
+    coll_lay = sum(_c(v) for k,v in infrac.items() if "layout" in k)
+    coll_veh = sum(_c(v) for k,v in infrac.items() if "vehicle" in k)
+    print(f"{tag}: DS={ds}  RC={rc}  status={status}  coll_lay={coll_lay:.4f}  coll_veh={coll_veh:.4f}")
 except Exception as e:
     print(f"{tag}: parse error {e}")
 PY

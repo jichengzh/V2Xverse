@@ -10,10 +10,13 @@ Coordinate convention (verified against pnp_agent_e2e.py:tick()):
   pos = (gps_x, gps_y) in GPS-metric frame from RoutePlanner
         where gps_x = pos[0], gps_y = pos[1]
   theta = compass heading (radians, IMU)
-  rotation alpha = theta + pi/2  (matches R in tick() local_command_point)
+  rotation alpha = pi/2 - theta  ← matches transform_2d_points (line 799):
+                                    r = np.pi/2 - measurements["theta"]
+  ★ FIX-C: was wrongly theta + pi/2, which cancels in round-trip but causes
+            ~2*theta rotation error when re-projecting at a different heading.
 
-  ego_local → world:  wp_w = R(alpha) @ wp_l + [gps_x, gps_y]
-  world → ego_local:  wp_l = R(alpha)^T @ (wp_w - [gps_x, gps_y])
+  ego_local → world:  wp_w = R(pi/2 - theta) @ wp_l + [gps_x, gps_y]
+  world → ego_local:  wp_l = R(pi/2 - theta)^T @ (wp_w - [gps_x, gps_y])
 
   Round-trip guarantee: world_to_ego_local(ego_local_to_world(wp, p), p) == wp
                         (proven analytically; verified in V0 test)
@@ -64,7 +67,7 @@ def ego_local_to_world(
     -------
     (N, 2) float array in world GPS-metric frame.
     """
-    R = _rot(theta + np.pi / 2)
+    R = _rot(np.pi / 2 - theta)
     return (R @ np.asarray(wp_local, dtype=np.float64).T).T + np.array([gps_x, gps_y])
 
 
@@ -78,7 +81,7 @@ def world_to_ego_local(
 
     Exact inverse of ego_local_to_world.
     """
-    R = _rot(theta + np.pi / 2)
+    R = _rot(np.pi / 2 - theta)
     wp_rel = np.asarray(wp_world, dtype=np.float64) - np.array([gps_x, gps_y])
     return (R.T @ wp_rel.T).T
 
@@ -157,6 +160,7 @@ class L1PlanStore:
         gps_y: float,
         theta: float,
         t_anchor: float,
+        max_speed: float = 5.0,
     ) -> None:
         """Anchor ego-local waypoints to world frame and store with timestamp.
 
@@ -170,10 +174,23 @@ class L1PlanStore:
             Compass heading (radians) at inference time.
         t_anchor : float
             CARLA game time (seconds) at inference time.
+        max_speed : float
+            Controller max_speed (m/s) from config.  Used to compute
+            desired_speed using the L0-proven formula on fresh wp_ego.
         """
         wp_world = ego_local_to_world(wp_ego, gps_x, gps_y, theta)
+
+        # ★ V2: freeze desired_speed from FRESH wp_ego (L0-proven formula, dt=0).
+        # wp_ego is fully in front of the vehicle at inference time → monotone
+        # Euclidean norms → clean diffs → no geometric spike.  Held until the
+        # next inference frame (every skip_frames * tick_dt ≈ 200 ms).
+        _wp = np.asarray(wp_ego, dtype=np.float64)
+        _disp = np.linalg.norm(_wp, ord=2, axis=1)          # (N_WP,)
+        _v = float(np.mean(np.diff(_disp)[:3])) * float(max_speed)
+
         self._plan = {
-            'waypoints_world': wp_world,  # (10, 2) world frame
+            'waypoints_world': wp_world,       # (10, 2) world frame
+            'desired_speed':   max(_v, 0.0),   # ★ V2: frozen scalar (m/s)
             'gps_x': gps_x,
             'gps_y': gps_y,
             'theta': theta,
@@ -211,3 +228,15 @@ class L1PlanStore:
     def has_plan(self) -> bool:
         """True after the first inference frame has stored a plan."""
         return self._plan is not None
+
+    @property
+    def desired_speed(self) -> float:
+        """Desired speed frozen at the last inference frame (m/s).
+
+        Computed from fresh ego-local waypoints (L0-proven formula, dt=0):
+            mean(np.diff(norms(wp_ego))[:3]) * max_speed
+        Returns 0.0 if no plan has been stored yet.
+        """
+        if self._plan is None:
+            return 0.0
+        return self._plan.get('desired_speed', 0.0)
