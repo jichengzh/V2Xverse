@@ -19,6 +19,7 @@ from common.torch_helper import load_checkpoint as load_planning_model_checkpoin
 
 from team_code.utils.carla_birdeye_view import BirdViewProducer, BirdViewCropType, PixelDimensions
 from team_code.pnp_infer_action_e2e import PnP_infer
+from team_code.closedloop.action_fifo_delay import ActionFifoDelay
 
 from team_code.planner_pnp import RoutePlanner
 import team_code.utils.yaml_utils as yaml_utils
@@ -165,6 +166,27 @@ class PnP_Agent(autonomous_agent.AutonomousAgent):
                                 planning_model=planning_model,
                                 perception_dataloader=perception_dataloader,
                                 device=device)
+
+        sim_cfg = self.config.get('simulation', {})
+        action_fifo_delay_ms = float(sim_cfg.get('action_fifo_delay_ms', 0.0))
+        action_fifo_audit = bool(sim_cfg.get('action_fifo_audit', False))
+        action_fifo_audit_path = None
+        if action_fifo_audit and self.infer.save_path is not None:
+            action_fifo_audit_path = os.path.join(
+                str(self.infer.save_path), 'meta', 'action_fifo_audit.csv')
+        self._action_fifo = ActionFifoDelay(
+            delay_ms=action_fifo_delay_ms,
+            sim_rate_hz=20.0,
+            audit_path=action_fifo_audit_path,
+        )
+        print(
+            '[pnp_agent] action FIFO delay=%.0fms (%d frames at 20Hz), audit=%s'
+            % (
+                action_fifo_delay_ms,
+                self._action_fifo.delay_frames,
+                action_fifo_audit_path or 'disabled',
+            )
+        )
 
 
     def _init(self):
@@ -473,9 +495,9 @@ class PnP_Agent(autonomous_agent.AutonomousAgent):
             if _l1_enabled and self.infer._l1_plan_stores is not None:
                 l1_ctrl = self.infer.run_l1_step(ego_data_l1, timestamp)
                 if l1_ctrl:           # non-empty: at least one vehicle has a plan
-                    return l1_ctrl
+                    return self._action_fifo.release(l1_ctrl, self.step)
             # L0 fallback (L1 disabled, or no plan yet at sim start)
-            return self.infer.prev_control
+            return self._action_fifo.release(self.infer.prev_control, self.step)
 
         # capture a list of sensor data from rsu.
         # ★C-5: in no-roadside arm rsu_data stays [] -> downstream L950
@@ -511,9 +533,13 @@ class PnP_Agent(autonomous_agent.AutonomousAgent):
                                                             timestamp=timestamp)
 
         ### return the control signal in list format.
-        return control_all
+        return self._action_fifo.release(control_all, self.step)
 
     def destroy(self):
+        try:
+            self._action_fifo.close()
+        except Exception as ex:
+            print('action FIFO audit flush failed:', ex)
         try:
             del self.perception_model
             del self.planning_model
